@@ -110,6 +110,10 @@ Tout tourne dans Docker : rien à installer sur la machine hôte à part Docker.
 - `front-pnpm-store` : un volume qui sert de cache des paquets pnpm.
 - Port **5173**. `server.host: true` dans `vite.config.ts` fait écouter Vite sur
   toutes les interfaces, pour la même raison que l'API.
+- **Tailwind CSS v4**, intégré via le plugin Vite `@tailwindcss/vite` (déclaré
+  dans `vite.config.ts`) et `@import "tailwindcss";` en tête de
+  `src/index.css`. Pas de `tailwind.config.js` : la v4 se configure directement
+  en CSS (`@theme`). Le même Tailwind sera réutilisé avec Next.js.
 
 ### Commandes
 
@@ -131,8 +135,71 @@ ipnpm <cmd>              # pnpm dans le conteneur front  (ex : ipnpm dev)
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **axum**    | Framework web (routes, handlers, extracteurs). Maintenu par l'équipe tokio.                                                                                                                            |
 | **tokio**   | Runtime async : exécute les `async fn`, fournit les I/O réseau. Indispensable à axum. `#[tokio::main]` démarre le runtime.                                                                              |
-| **sqlx** *(prévu)* | Accès à la base en **SQL écrit à la main**, async, avec des requêtes vérifiées à la compilation (`query!`, `query_as!`). Pool de connexions et migrations intégrés.                              |
+| **sqlx**    | Accès à la base en **SQL écrit à la main**, async. Pool de connexions et migrations intégrés.                                                                                                       |
 | **PostgreSQL** | Base de données. Elle gère sans difficulté des dizaines de millions de lignes avec de bons index.                                                                                     |
+| **serde / serde_json** | Conversion structs Rust ↔ JSON (`#[derive(Serialize, Deserialize)]`), utilisée par le type `Json` d'axum. Le code est généré à la compilation, ce qui rend la conversion très rapide. |
+| **uuid / chrono** | Types Rust pour les colonnes `UUID` et `TIMESTAMPTZ` (features `uuid` et `chrono` de sqlx).                                                                                      |
+| **tracing** | Logs structurés. Le niveau est piloté par `RUST_LOG` dans `.env` (`info` par défaut).                                                                                                          |
+
+### Organisation du code
+
+```
+api/application/
+├── build.rs              # Recompile quand une migration est ajoutée
+├── migrations/           # Migrations SQL versionnées (<timestamp>_<nom>.sql)
+└── src/
+    ├── main.rs           # Démarrage : logs, pool, migrations, routeur, serveur
+    ├── state.rs          # AppState : état partagé (le pool PgPool)
+    ├── error.rs          # AppError → réponse HTTP JSON, `?` utilisable partout
+    ├── pagination.rs     # Pagination par curseur réutilisable (CursorParams, Page<T>)
+    └── users/            # Un dossier par domaine métier
+        ├── mod.rs        # Le routeur du domaine
+        ├── model.rs      # Structs exposées par l'API
+        ├── repository.rs # TOUTES les requêtes SQL du domaine
+        └── handlers.rs   # Handlers HTTP : extraient les paramètres, appellent le repository
+```
+
+- **Un module par domaine métier** (`users`, puis `products`, `orders`…), chacun
+  avec le même découpage. Chaque domaine expose son `router()`, fusionné dans
+  `main.rs`.
+- **Le SQL est confiné dans `repository.rs`**. Les handlers ne contiennent
+  aucun SQL : ils traduisent HTTP ↔ appels au repository.
+- **Les erreurs passent par `AppError`**. `NotFound` donne une 404, une erreur
+  sqlx donne une 500, avec un message générique renvoyé au client et le détail
+  dans les logs serveur.
+- **Le JSON est en camelCase** (`firstName`, `createdAt`…), la convention côté
+  JS/Next.js.
+- **Les migrations sont appliquées au démarrage de l'API** (`sqlx::migrate!()`).
+  Elles sont embarquées dans le binaire, et sqlx garde la trace de celles déjà
+  passées dans la table `_sqlx_migrations`.
+- Les requêtes utilisent pour l'instant `query_as::<_, T>` (mapping via
+  `FromRow`). La vérification à la compilation (`query_as!`) viendra avec
+  **sqlx-cli** et le mode hors ligne (`cargo sqlx prepare`).
+
+### Routes
+
+| Méthode | Route         | Réponse                                                                    |
+| ------- | ------------- | -------------------------------------------------------------------------- |
+| GET     | `/health`     | `ok` si l'API répond **et** que la base est joignable (sinon 503)           |
+| GET     | `/users`      | `{ items: User[], nextCursor: uuid \| null }`, paginé : `?limit=` (50 par défaut, 100 max) et `?after=<nextCursor>` |
+| GET     | `/users/{id}` | Un `User`, 404 s'il n'existe pas, 400 si l'id n'est pas un UUID              |
+
+### Conventions base de données
+
+- **Clés primaires en UUID v7** (`DEFAULT uuidv7()`, natif depuis Postgres 18).
+  Un UUID n'est pas devinable, contrairement à un entier auto-incrémenté : on
+  peut l'exposer dans les URLs sans permettre l'énumération (`/users/1`,
+  `/users/2`…). Comme la version 7 est **ordonnée dans le temps**, les
+  insertions restent efficaces dans l'index, et la pagination par curseur
+  fonctionne directement sur l'id.
+- **`TIMESTAMPTZ`** pour toutes les dates : stockées en UTC.
+- **`created_at` / `updated_at`** sur chaque table.
+- **Email unique sans tenir compte de la casse** : index unique sur
+  `lower(email)`. Les recherches doivent filtrer avec
+  `WHERE lower(email) = lower($1)` pour utiliser cet index.
+- **Mots de passe** : uniquement un hash (argon2), dans `password_hash`. Cette
+  colonne n'est **jamais** lue par les requêtes de lecture, et n'est pas
+  présente dans la struct `User`.
 
 ### Pourquoi sqlx plutôt qu'un ORM
 
@@ -157,7 +224,9 @@ Ces règles comptent bien plus que le choix des bibliothèques :
 1. **Index** sur toutes les colonnes filtrées, triées ou jointes. Vérifier les
    requêtes importantes avec `EXPLAIN ANALYZE`.
 2. **Pagination par curseur** (`WHERE id > $1 LIMIT n`) plutôt que `OFFSET`,
-   qui ralentit à mesure que l'on avance dans les pages.
+   qui ralentit à mesure que l'on avance dans les pages. Elle est implémentée
+   dans `pagination.rs`, avec une ligne de plus chargée pour savoir s'il existe
+   une page suivante.
 3. **Jamais de N+1** : aucune requête SQL dans une boucle.
 4. **Ne sélectionner que les colonnes utiles** : pas de `SELECT *` sur les
    listes.
@@ -174,7 +243,13 @@ Ces règles comptent bien plus que le choix des bibliothèques :
   Le front final sera en Next.js. L'API doit donc être pensée comme une API
   indépendante, consommable par n'importe quel client.
 - **pnpm** comme package manager pour le front.
+- **Tailwind CSS v4** pour le style du front.
 - **Port 8080** pour l'API.
 - **PostgreSQL 18** comme base de données, dans le service `database`, avec ses
   identifiants dans `.env`.
-- **sqlx** envisagé pour l'accès aux données (pas encore installé).
+- **sqlx** pour l'accès aux données.
+- **Organisation de l'API par domaine métier** (`users/`…), avec le SQL confiné
+  dans les repositories.
+- **UUID v7** comme clés primaires, **JSON en camelCase**, **pagination par
+  curseur** sur toutes les listes.
+- **Migrations appliquées au démarrage** de l'API.
